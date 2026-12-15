@@ -2,57 +2,78 @@ import logging
 import sys
 from pathlib import Path
 import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.pipeline import Pipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from f1_predictions.predict import generate_predictions
+from f1_predictions.train import (
+    CATEGORICAL_FEATURES,
+    NUMERIC_FEATURES,
+    add_relative_features,
+    build_preprocessor,
+    evaluate_predictions,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-def run_error_analysis(
+def run_multi_gp_evaluation(
     features_csv_path: str = "data/processed/combined_race_features.csv",
-    test_gp: str = "United States Grand Prix",
-    output_csv: str = "data/processed/test_predictions.csv",
+    output_csv: str = "data/processed/all_gp_predictions.csv",
 ) -> None:
+    """Generate strict out-of-sample predictions for every Grand Prix via Leave-One-GP-Out."""
     df = pd.read_csv(features_csv_path)
-    test_df = df[df["GrandPrix"] == test_gp].copy()
+    df = add_relative_features(df)
 
-    preds_df = generate_predictions(test_df)
+    all_preds = []
+    gp_summaries = []
 
-    # 1. Breakdown by Tyre Compound
-    compound_summary = (
-        preds_df.groupby("Compound")
-        .agg(
-            Laps=("LapTimeSec", "count"),
-            MAE_sec=("AbsErrorSec", "mean"),
-            MeanBias_sec=("ErrorSec", "mean"),
+    for held_out_gp in sorted(df["GrandPrix"].unique()):
+        train_df = df[df["GrandPrix"] != held_out_gp].copy()
+        test_df = df[df["GrandPrix"] == held_out_gp].copy()
+
+        pipeline = Pipeline(
+            steps=[
+                ("preprocessor", build_preprocessor()),
+                (
+                    "regressor",
+                    RandomForestRegressor(
+                        n_estimators=200, max_depth=8, min_samples_leaf=5, random_state=42, n_jobs=-1
+                    ),
+                ),
+            ]
         )
-        .round(4)
-    )
-    print(f"\n=== Error Analysis by Tyre Compound ({test_gp}) ===")
-    print(compound_summary.to_string())
+        pipeline.fit(train_df[NUMERIC_FEATURES + CATEGORICAL_FEATURES], train_df["TargetDeltaSec"])
 
-    # 2. Breakdown by Driver (Top 5 most accurate vs Top 5 highest error)
-    driver_summary = (
-        preds_df.groupby(["Driver", "Team"])
-        .agg(
-            Laps=("LapTimeSec", "count"),
-            MAE_sec=("AbsErrorSec", "mean"),
-            MeanActual_sec=("LapTimeSec", "mean"),
-            MeanPred_sec=("PredictedLapTimeSec", "mean"),
+        test_df["PredictedDeltaSec"] = pipeline.predict(test_df[NUMERIC_FEATURES + CATEGORICAL_FEATURES])
+        test_df["PredictedLapTimeSec"] = test_df["PrevLapTimeSec"] + test_df["PredictedDeltaSec"]
+        test_df["ErrorSec"] = test_df["PredictedLapTimeSec"] - test_df["LapTimeSec"]
+        test_df["AbsErrorSec"] = test_df["ErrorSec"].abs()
+
+        metrics = evaluate_predictions(test_df["LapTimeSec"], test_df["PredictedLapTimeSec"])
+        baseline = evaluate_predictions(test_df["LapTimeSec"], test_df["PrevLapTimeSec"].values)
+        gp_summaries.append(
+            {
+                "GrandPrix": held_out_gp,
+                "Laps": len(test_df),
+                "Baseline_MAE": baseline["MAE_sec"],
+                "Model_MAE": metrics["MAE_sec"],
+                "Model_RMSE": metrics["RMSE_sec"],
+                "Model_R2": metrics["R2"],
+            }
         )
-        .round(4)
-        .sort_values("MAE_sec")
-    )
-    print(f"\n=== Driver Error Breakdown ({test_gp}) ===")
-    print(driver_summary.to_string())
+        all_preds.append(test_df)
 
-    # Save full predictions for dashboard and inspection
+    summary_df = pd.DataFrame(gp_summaries)
+    print("\n=== Leave-One-Grand-Prix-Out (Unseen Circuit) Evaluation ===")
+    print(summary_df.to_string(index=False))
+
+    combined_preds = pd.concat(all_preds, ignore_index=True)
     out_path = Path(output_csv)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    preds_df.to_csv(out_path, index=False)
-    logger.info(f"Saved detailed test predictions to {out_path}")
+    combined_preds.to_csv(out_path, index=False)
+    logger.info(f"Saved {len(combined_preds)} out-of-sample predictions across all GPs to {out_path}")
 
 if __name__ == "__main__":
-    run_error_analysis()
+    run_multi_gp_evaluation()
